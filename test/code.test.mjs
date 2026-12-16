@@ -1278,3 +1278,32 @@ test("slug_ handles null/undefined and copyFile_ rejects invalid Drive IDs conta
   assert.ok(errors.some((e) => /Invalid Drive file ID/.test(e)));
   assert.deepEqual(Object.keys(gh.getBranchFiles("drive2git-sync")), ["README.md"]);
 });
+
+test("discovery counts UTF-8 array brackets and separators at the batch limit", () => {
+  const when = "2026-01-01T00:00:00.000Z";
+  const cursor = ["1970-01-01T00:00:00.000Z", ""];
+  const ids = ["A", "Bé"];
+  const pairs = ids.map((id) => [when, id]);
+  const limit = Buffer.byteLength(JSON.stringify(pairs));
+  function discover(maxBytes) {
+    let index = 0;
+    const drive = { getFolderById: () => ({ searchFiles: () => ({
+      hasNext: () => index < ids.length,
+      next: () => {
+        const id = ids[index++];
+        return { getId: () => id, getMimeType: () => "text/plain", getLastUpdated: () => new Date(when) };
+      },
+    }) }) };
+    const { ctx } = loadScript({ driveApp: drive });
+    ctx.MAX_DISCOVERY_BATCH_BYTES = maxBytes;
+    const props = {
+      getProperty: () => null,
+      setProperties() {},
+      setProperty() {},
+    };
+    const batch = ctx.discoverBatch_({ deadline: Date.now() + 300_000 }, props, "DISCOVERY", cursor, () => false);
+    return { ids: Array.from(batch.items, ({ pair }) => pair[1]), more: batch.more };
+  }
+  assert.deepEqual(discover(limit), { ids, more: false });
+  assert.deepEqual(discover(limit - 1), { ids: ["A"], more: true });
+});

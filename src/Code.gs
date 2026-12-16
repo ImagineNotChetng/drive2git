@@ -1147,12 +1147,38 @@ function commitTreeChanges_(c, state, treeItems, message) {
   return newCommitSha;
 }
 
+/**
+ * Make an error or value safe to log: remove the configured token (plain and
+ * URL-encoded), common credential shapes, URL user info and long opaque strings
+ * (Git SHAs are kept), replace control characters and cut to 200 characters.
+ *
+ * @param {*} value Error or value to describe.
+ * @param {string=} token Configured GitHub token.
+ * @returns {string} Redacted one-line text.
+ */
 function redactError_(value, token) {
   var message = value && value.message ? String(value.message) : String(value);
-  if (token) message = message.split(token).join('[redacted]');
+  if (token) {
+    var forms = [String(token)];
+    try {
+      forms.push(encodeURIComponent(String(token)));
+    } catch (ignored) {
+      // A lone surrogate cannot be encoded; the plain form is still removed.
+    }
+    forms.forEach(function (form) {
+      if (form) message = message.split(form).join('[redacted]');
+    });
+  }
   return message
     .replace(/\b(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]+/gi, '[redacted]')
     .replace(/\b(?:Bearer|Basic)\s+[^\s'",;]+/gi, '[redacted]')
+    .replace(/\btoken\s+[A-Za-z0-9_.\-]{20,}/gi, '[redacted]')
+    .replace(/\b(authorization|x-access-token|access_token|token|password|secret)(["']?\s*[:=]\s*["']?)[^\s'",;&]+/gi,
+      '$1$2[redacted]')
+    .replace(/(\/\/)[^\/\s:@]+:[^\/\s@]+@/g, '$1[redacted]@')
+    .replace(/[A-Za-z0-9+\/_\-]{40,}={0,2}/g, function (match) {
+      return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(match) ? match : '[redacted]';
+    })
     .replace(/[\x00-\x1f\x7f]+/g, ' ')
     .slice(0, 200);
 }
@@ -1311,15 +1337,15 @@ function saveRetryIds_(props, key, ids) {
 }
 
 /**
- * Check whether a Drive file still belongs to `folderId`. When a test double does
- * not implement `getParents()`, assume the file belongs to the folder.
+ * Check whether a Drive file still belongs to `folderId`. A file whose parents
+ * cannot be inspected is treated as outside the folder.
  *
  * @param {{getParents?: function(): {hasNext: function(): boolean, next: function(): {getId: function(): string}}}} file Drive file object.
  * @param {string} folderId Configured folder ID.
- * @returns {boolean} `true` if the file is in the folder (or parents cannot be inspected).
+ * @returns {boolean} `true` only if one of the file's parents is the folder.
  */
 function isInFolder_(file, folderId) {
-  if (!file || typeof file.getParents !== 'function') return true;
+  if (!file || typeof file.getParents !== 'function') return false;
   var parents = file.getParents();
   while (parents.hasNext()) {
     if (parents.next().getId() === folderId) return true;

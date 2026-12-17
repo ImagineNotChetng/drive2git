@@ -329,8 +329,16 @@ function syncChatsLocked_(c) {
   var branchInfo = ensureBranch_(c);
   var state = loadBranchState_(c, branchInfo.headCommitSha);
 
+  // A file that was copied stays copied even if its retry entry cannot be
+  // cleared: keep the ID queued so the next run retries it harmlessly.
   function removeRetry(id) {
-    if (retryIds.delete(id)) saveRetryIds_(props, retryKey, Array.from(retryIds));
+    if (!retryIds.delete(id)) return;
+    try {
+      saveRetryIds_(props, retryKey, Array.from(retryIds));
+    } catch (err) {
+      retryIds.add(id);
+      console.error(LOG_PREFIX + ': WARNING could not clear a retry entry; it will be retried next run: ' + redactError_(err, c.GITHUB_TOKEN));
+    }
   }
 
   function copy(id, retry) {
@@ -379,7 +387,12 @@ function syncChatsLocked_(c) {
   }
   if (attempted.length) {
     attempted.forEach(function (id) { retryIds.delete(id); retryIds.add(id); });
-    saveRetryIds_(props, retryKey, Array.from(retryIds));
+    try {
+      saveRetryIds_(props, retryKey, Array.from(retryIds));
+    } catch (err) {
+      // Rotation only changes the order; the stored list is still valid.
+      console.error(LOG_PREFIX + ': WARNING could not save the rotated retry order: ' + redactError_(err, c.GITHUB_TOKEN));
+    }
   }
 
   while (!summary.stoppedEarly && !outOfTime_(c)) {

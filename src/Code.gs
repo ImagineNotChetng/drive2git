@@ -186,13 +186,15 @@ function saveDiscovery_(props, key, previous, cursor, items, more, token) {
   var pageBytes = 2; // JSON array brackets, plus one comma per additional item.
   var count = 0;
   items.forEach(function (entry) {
-    if (pageBytes + entry.bytes > MAX_DISCOVERY_PROPERTY_BYTES) {
+    var entryBytes = entry.bytes + (page.length ? 1 : 0);
+    if (pageBytes + entryBytes > MAX_DISCOVERY_PROPERTY_BYTES) {
       pages[key + '_' + slot + '_' + count++] = '[' + page.join(',') + ']';
       page = [];
       pageBytes = 2;
+      entryBytes = entry.bytes;
     }
     page.push(entry.json);
-    pageBytes += entry.bytes;
+    pageBytes += entryBytes;
   });
   if (page.length) pages[key + '_' + slot + '_' + count++] = '[' + page.join(',') + ']';
   var header = JSON.stringify({cursor: cursor, slot: slot, count: count, more: more, token: token});
@@ -211,7 +213,7 @@ function clearDiscovery_(props, key) {
 
 function discoveryEntry_(pair) {
   var json = JSON.stringify(pair);
-  return {pair: pair, json: json, bytes: utf8ByteLength_(json) + 1};
+  return {pair: pair, json: json, bytes: utf8ByteLength_(json)};
 }
 
 function loadDiscovery_(props, key, cursor) {
@@ -281,7 +283,10 @@ function discoverBatch_(c, props, key, cursor, onFailure) {
 
   var items = saved ? saved.items : [];
   var more = !!(saved && saved.more);
-  var bytes = items.reduce(function (sum, entry) { return sum + entry.bytes; }, 0);
+  // Measure the batch as one JSON array: brackets and n - 1 separators.
+  var bytes = items.reduce(function (sum, entry, index) {
+    return sum + entry.bytes + (index ? 1 : 0);
+  }, 2);
   var finished = false;
   var sameTime = [];
   while (Date.now() < until) {
@@ -312,10 +317,10 @@ function discoverBatch_(c, props, key, cursor, onFailure) {
       if (index < items.length && compareCursor_(items[index].pair, pair) === 0) continue;
       var entry = discoveryEntry_(pair);
       if (entry.bytes + 2 > MAX_DISCOVERY_PROPERTY_BYTES) throw new Error('Drive file ID exceeds discovery capacity');
+      bytes += entry.bytes + (items.length ? 1 : 0);
       items.splice(index, 0, entry);
-      bytes += entry.bytes;
-      while (bytes > MAX_DISCOVERY_BATCH_BYTES) {
-        bytes -= items.pop().bytes;
+      while (items.length && bytes > MAX_DISCOVERY_BATCH_BYTES) {
+        bytes -= items.pop().bytes + (items.length ? 1 : 0);
         more = true;
       }
     } catch (err) {

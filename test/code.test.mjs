@@ -991,7 +991,11 @@ test("per-file Drive RPC errors during folder scan and retry metadata checks are
     lastUpdated: "2026-11-30T10:01:00.000Z",
   });
   const drive2 = createMockDrive(FOLDER, [badRetry, goodRetry]);
-  const gh2 = createMockGitHub({ initialFiles: { "README.md": "hi\n" } });
+  // The branch already exists, so the saved cursor stays in force.
+  const gh2 = createMockGitHub({
+    initialFiles: { "README.md": "hi\n" },
+    branches: { "drive2git-sync": { "README.md": "hi\n" } },
+  });
   const { ctx: ctx2, store: store2, errors: errors2 } = loadScript({
     github: gh2.fetch,
     driveApp: drive2.DriveApp,

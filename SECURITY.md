@@ -20,6 +20,8 @@ requires `ALLOW_PUBLIC_DESTINATION=true`. Making the repository public later can
 previous copies and their Git history. Archive only material you are authorized to transfer
 to the destination. The script is intended for self-managed use in your own account.
 
+Files moved or restored into the configured folder can be archived by the periodic ID check even if their modification times are old. The script rechecks folder membership before copying them.
+
 What reaches GitHub: chat titles (in file names and Markdown headings), the raw chat text with your prompts, pasted documents, model answers and model thoughts, and any outside image links written in the chat text. Drive images become placeholders, but an outside image link stays live, so viewing the Markdown in a renderer that loads images contacts that server.
 
 Chat records often contain sensitive prompts, code, or pasted documents. Sync them to a **private** GitHub repository unless you specifically intend for every chat in the configured Drive folder to be public. Raw JSON includes model thoughts and prompt metadata. Repository visibility and collaborator access apply on every branch. Removing a Drive file leaves existing GitHub copies and history in place. Treat source-derived Markdown as untrusted in other renderers or automation.

@@ -82,7 +82,11 @@ test("Sync resumes shared timestamps by ID and budgets unordered discovery", () 
   assert.equal(next.written, 1);
   assert.deepEqual(JSON.parse(x.store[stateKey(x, "CURSOR")]), [WHEN, "AAA"]);
   assert.equal(x.ctx.syncChats().written, 1);
-  assert.equal(x.ctx.syncChats().scanned, 0);
+  // A quiet run checks again only the file that shares the cursor's time.
+  const quiet = x.ctx.syncChats();
+  assert.equal(quiet.scanned, 1);
+  assert.equal(quiet.written, 0);
+  assert.equal(quiet.skipped, 1);
 });
 
 test("Sync backfills after a branch change without replacing the old checkpoint", () => {

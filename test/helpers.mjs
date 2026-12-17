@@ -175,7 +175,7 @@ export function createMockDrive(folderId, initialFiles = []) {
  * @param {Object<string, Object<string, string|Buffer>>} [opts.branches] Extra pre-existing branches.
  * @param {boolean} [opts.truncateRecursiveTree] Simulate `truncated: true` on `?recursive=1`.
  * @param {number} [opts.contentsApiLimit] Maximum byte size accepted by `PUT/GET /contents/`.
- * @param {function(object): [number, object]|null} [opts.onRequest] Optional request interceptor.
+ * @param {function(object): [number, object, object=]|null} [opts.onRequest] Optional request interceptor; the third element sets response headers.
  */
 export function createMockGitHub({
   repo = "example-org/example-notes",
@@ -260,10 +260,11 @@ export function createMockGitHub({
 
   const base = `https://api.github.com/repos/${repo}`;
 
-  function respond(code, json) {
+  function respond(code, json, headers = {}) {
     return {
       getResponseCode: () => code,
       getContentText: () => (typeof json === "string" ? json : JSON.stringify(json)),
+      getAllHeaders: () => ({ ...headers }),
     };
   }
 
@@ -301,7 +302,7 @@ export function createMockGitHub({
 
     if (onRequest) {
       const intercepted = onRequest(req);
-      if (intercepted) return respond(intercepted[0], intercepted[1]);
+      if (intercepted) return respond(intercepted[0], intercepted[1], intercepted[2]);
     }
 
     if (method === "get" && urlNoQuery === base) {

@@ -82,7 +82,11 @@ test("Sync resumes shared timestamps by ID and budgets unordered discovery", () 
   assert.equal(next.written, 1);
   assert.deepEqual(JSON.parse(x.store[stateKey(x, "CURSOR")]), [WHEN, "AAA"]);
   assert.equal(x.ctx.syncChats().written, 1);
-  assert.equal(x.ctx.syncChats().scanned, 0);
+  // A quiet run checks again only the file that shares the cursor's time.
+  const quiet = x.ctx.syncChats();
+  assert.equal(quiet.scanned, 1);
+  assert.equal(quiet.written, 0);
+  assert.equal(quiet.skipped, 1);
 });
 
 test("Sync backfills after a branch change without replacing the old checkpoint", () => {
@@ -163,4 +167,56 @@ test("Sync CI checks Apps Script syntax at the documented minimum Node release",
   const workflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
   assert.match(workflow, /22\.12\.0/);
   assert.match(workflow, /node --check < src\/Code\.gs/);
+});
+
+function failRetrySaves(instance) {
+  const retryKey = stateKey(instance, "RETRY_IDS");
+  const real = instance.ctx.PropertiesService;
+  instance.ctx.PropertiesService = {
+    getScriptProperties: () => {
+      const props = real.getScriptProperties();
+      return {
+        ...props,
+        setProperty: (k, v) => {
+          if (k === retryKey) throw new Error("Property storage quota exceeded");
+          return props.setProperty(k, v);
+        },
+        deleteProperty: (k) => {
+          if (k === retryKey) throw new Error("Property storage quota exceeded");
+          return props.deleteProperty(k);
+        },
+      };
+    },
+  };
+  return retryKey;
+}
+
+test("A copied retry still counts as written when its retry entry cannot be cleared", () => {
+  const x = harness([paste("OLD_ID")]);
+  x.store[stateKey(x, "RETRY_IDS")] = JSON.stringify(["OLD_ID"]);
+  const retryKey = failRetrySaves(x);
+  const result = x.ctx.syncChats();
+  assert.equal(result.failed, 0);
+  assert.equal(result.retried, 1);
+  assert.equal(result.written, 1);
+  assert.deepEqual(JSON.parse(x.store[retryKey]), ["OLD_ID"]);
+  assert.ok(x.errors.some((line) => line.includes("could not clear a retry entry")));
+});
+
+test("A failed save of the rotated retry order does not stop the run", () => {
+  const x = harness([paste("AAA"), paste("BBB")], {
+    github: createMockGitHub({
+      onRequest(req) {
+        if (req.method === "put") return [503, { message: "Temporary service error" }];
+        return null;
+      },
+    }),
+  });
+  x.store[stateKey(x, "RETRY_IDS")] = JSON.stringify(["AAA", "BBB"]);
+  const retryKey = failRetrySaves(x);
+  const result = x.ctx.syncChats();
+  assert.equal(result.written, 0);
+  assert.ok(result.failed >= 2);
+  assert.deepEqual(JSON.parse(x.store[retryKey]), ["AAA", "BBB"]);
+  assert.ok(x.errors.some((line) => line.includes("could not save the rotated retry order")));
 });

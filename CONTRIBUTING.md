@@ -34,3 +34,7 @@ These commands run completely offline with zero network calls and zero credentia
 - [ ] `node examples/local-demo.mjs` runs cleanly.
 - [ ] New behavior and bug fixes have regression tests in `test/code.test.mjs`.
 - [ ] Documentation (`README.md`, `docs/DESIGN.md`, `SECURITY.md`) reflects any property, scope, or behavior changes.
+
+## Code of Conduct
+
+Everyone who takes part in this project is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).

@@ -554,7 +554,9 @@ test("reconciliation resumes a partial folder scan and rechecks membership befor
   const file = (id) => createMockDriveFile({
     id, name: id, content: "example", mimeType: "text/plain", lastUpdated: "2026-11-01T10:00:00Z",
   });
-  const drive = createMockDrive(FOLDER, [file("RECENT")]);
+  const drive = createMockDrive(FOLDER, [createMockDriveFile({
+    id: "RECENT", name: "Recent", content: "recent", mimeType: "text/plain", lastUpdated: "2026-12-02T10:00:00Z",
+  })]);
   const github = createMockGitHub({
     onRequest(req) {
       if (req.method === "put" && req.urlNoQuery.includes("--FIRST")) now += 240_000;
@@ -580,6 +582,39 @@ test("reconciliation resumes a partial folder scan and rechecks membership befor
   const files = github.getBranchFiles("drive2git-sync");
   assert.ok(files["aistudio/pastes/last--LAST.txt"]);
   assert.equal(files["aistudio/pastes/gone--GONE.txt"], undefined);
+});
+
+test("the missing-ID sweep skips an unreadable ID and a retired file, but copies later files", () => {
+  const file = (id, when) => createMockDriveFile({
+    id, name: id, content: "sample", mimeType: "text/plain", lastUpdated: when,
+  });
+  const older = "2026-11-01T10:00:00Z";
+  const drive = createMockDrive(FOLDER, [file("RECENT", "2026-12-04T10:00:00Z")]);
+  const github = createMockGitHub();
+  const { ctx, store } = loadScript({ driveApp: drive.DriveApp, github: github.fetch });
+  assert.equal(ctx.syncChats().written, 1);
+  const unreadable = file("UNREADABLE", older);
+  let first = true;
+  unreadable.getId = () => {
+    if (first) { first = false; throw new Error("Drive could not read this ID"); }
+    return "UNREADABLE";
+  };
+  const retired = file("RETIRED", older);
+  const deadKey = fieldKey(ctx, "DEAD_LETTER");
+  store[deadKey] = JSON.stringify(["RETIRED"]);
+  for (const item of [unreadable, retired, file("LATER", older)]) drive.addFile(item);
+  const result = ctx.syncChats();
+  assert.equal(result.failed, 1);
+  assert.equal(result.stoppedEarly, false);
+  assert.equal(result.written, 1);
+  const files = github.getBranchFiles("drive2git-sync");
+  assert.ok(files["aistudio/pastes/later--LATER.txt"]);
+  assert.equal(files["aistudio/pastes/retired--RETIRED.txt"], undefined);
+  assert.deepEqual(JSON.parse(store[deadKey]), ["RETIRED"]);
+  assert.ok(JSON.parse(store[fieldKey(ctx, "RECONCILE")]).nextAt);
+  retired._state.lastUpdated = new Date("2026-12-05T10:00:00Z");
+  assert.equal(ctx.syncChats().written, 1);
+  assert.equal(store[deadKey], undefined);
 });
 
 test("an expired reconciliation token restarts safely and missed IDs use the normal retry queue", () => {
@@ -1087,7 +1122,11 @@ test("per-file Drive RPC errors during folder scan and retry metadata checks are
     lastUpdated: "2026-11-30T10:01:00.000Z",
   });
   const drive2 = createMockDrive(FOLDER, [badRetry, goodRetry]);
-  const gh2 = createMockGitHub({ initialFiles: { "README.md": "hi\n" } });
+  // The branch already exists, so the saved cursor stays in force.
+  const gh2 = createMockGitHub({
+    initialFiles: { "README.md": "hi\n" },
+    branches: { "drive2git-sync": { "README.md": "hi\n" } },
+  });
   const { ctx: ctx2, store: store2, errors: errors2 } = loadScript({
     github: gh2.fetch,
     driveApp: drive2.DriveApp,
@@ -1373,4 +1412,33 @@ test("slug_ handles null/undefined and copyFile_ rejects invalid Drive IDs conta
   assert.equal(summary.failed, 1);
   assert.ok(errors.some((e) => /Invalid Drive file ID/.test(e)));
   assert.deepEqual(Object.keys(gh.getBranchFiles("drive2git-sync")), ["README.md"]);
+});
+
+test("discovery counts UTF-8 array brackets and separators at the batch limit", () => {
+  const when = "2026-01-01T00:00:00.000Z";
+  const cursor = ["1970-01-01T00:00:00.000Z", ""];
+  const ids = ["A", "Bé"];
+  const pairs = ids.map((id) => [when, id]);
+  const limit = Buffer.byteLength(JSON.stringify(pairs));
+  function discover(maxBytes) {
+    let index = 0;
+    const drive = { getFolderById: () => ({ searchFiles: () => ({
+      hasNext: () => index < ids.length,
+      next: () => {
+        const id = ids[index++];
+        return { getId: () => id, getMimeType: () => "text/plain", getLastUpdated: () => new Date(when) };
+      },
+    }) }) };
+    const { ctx } = loadScript({ driveApp: drive });
+    ctx.MAX_DISCOVERY_BATCH_BYTES = maxBytes;
+    const props = {
+      getProperty: () => null,
+      setProperties() {},
+      setProperty() {},
+    };
+    const batch = ctx.discoverBatch_({ deadline: Date.now() + 300_000 }, props, "DISCOVERY", cursor, () => false);
+    return { ids: Array.from(batch.items, ({ pair }) => pair[1]), more: batch.more };
+  }
+  assert.deepEqual(discover(limit), { ids, more: false });
+  assert.deepEqual(discover(limit - 1), { ids: ["A"], more: true });
 });

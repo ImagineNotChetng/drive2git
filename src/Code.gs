@@ -24,6 +24,8 @@
  *
  * Managed automatically by the script:
  *   SYNC_STATE_<digest>_*    Cursor, retry IDs, discovery checkpoint and ID sweep
+ *   SYNC_PREFIX_<digest>     Last OUTPUT_PREFIX used for this folder, repository and branch
+ *   GITHUB_PAUSE_UNTIL       Time before which runs wait after a GitHub rate limit
  */
 
 var LOG_PREFIX = 'drive2git';
@@ -37,6 +39,14 @@ var COPY_RESERVE_MS = 60 * 1000;
 var MAX_DISCOVERY_BATCH_BYTES = 128000; // Two checkpoints can coexist during a durable update
 var MAX_DISCOVERY_PROPERTY_BYTES = 8000;
 var MAX_RETRY_PROPERTY_BYTES = 8000; // Stay safely under Apps Script's 9 KiB per-property limit
+var MAX_DEAD_LETTER_PROPERTY_BYTES = 8000;
+var MAX_FILE_ATTEMPTS = 5; // Failed tries before a file can leave the retry queue
+var DEAD_LETTER_AFTER_MS = 24 * 60 * 60 * 1000; // ...and only once it has failed for this long
+var GITHUB_PAUSE_KEY = 'GITHUB_PAUSE_UNTIL';
+var DEFAULT_RATE_LIMIT_PAUSE_MS = 60 * 1000;
+var MAX_RATE_LIMIT_PAUSE_MS = 60 * 60 * 1000;
+var EPOCH_CURSOR = ['1970-01-01T00:00:00.000Z', ''];
+var MAX_SAME_TIME_RECHECKS = 50;
 
 /**
  * Validate settings, run an initial sync, and replace this account's sync trigger under one lock.
@@ -110,12 +120,28 @@ function syncStateKey_(c) {
   ));
 }
 
+// A missing property is empty state. A property that does not parse is reported
+// and kept aside under <key>_CORRUPT, then treated as empty so the sync can go on.
 function readState_(props, key) {
+  var raw = props.getProperty(key);
+  if (raw === null || raw === undefined) return null;
   try {
-    return JSON.parse(props.getProperty(key));
+    return JSON.parse(raw);
   } catch (err) {
+    reportCorruptState_(props, key, raw);
     return null;
   }
+}
+
+function reportCorruptState_(props, key, raw) {
+  var copy = key + '_CORRUPT';
+  try {
+    if (props.getProperty(copy) === null) props.setProperty(copy, String(raw));
+  } catch (ignored) {
+    // The warning below still names the unreadable property.
+  }
+  console.error(LOG_PREFIX + ': WARNING saved state ' + key + ' could not be read and is treated as empty; ' +
+    'its old value is kept in ' + copy);
 }
 
 function compareCursor_(a, b) {
@@ -129,7 +155,10 @@ function readCursor_(props, key) {
     var timestamp = parseLastSync_(pair[0]);
     if (timestamp) return [timestamp, pair[1]];
   }
-  return ['1970-01-01T00:00:00.000Z', ''];
+  if (pair !== null) {
+    console.error(LOG_PREFIX + ': WARNING saved cursor ' + key + ' has an unexpected shape; scanning the folder from the start');
+  }
+  return EPOCH_CURSOR.slice();
 }
 
 function outOfTime_(c) {
@@ -157,13 +186,15 @@ function saveDiscovery_(props, key, previous, cursor, items, more, token) {
   var pageBytes = 2; // JSON array brackets, plus one comma per additional item.
   var count = 0;
   items.forEach(function (entry) {
-    if (pageBytes + entry.bytes > MAX_DISCOVERY_PROPERTY_BYTES) {
+    var entryBytes = entry.bytes + (page.length ? 1 : 0);
+    if (pageBytes + entryBytes > MAX_DISCOVERY_PROPERTY_BYTES) {
       pages[key + '_' + slot + '_' + count++] = '[' + page.join(',') + ']';
       page = [];
       pageBytes = 2;
+      entryBytes = entry.bytes;
     }
     page.push(entry.json);
-    pageBytes += entry.bytes;
+    pageBytes += entryBytes;
   });
   if (page.length) pages[key + '_' + slot + '_' + count++] = '[' + page.join(',') + ']';
   var header = JSON.stringify({cursor: cursor, slot: slot, count: count, more: more, token: token});
@@ -182,7 +213,7 @@ function clearDiscovery_(props, key) {
 
 function discoveryEntry_(pair) {
   var json = JSON.stringify(pair);
-  return {pair: pair, json: json, bytes: utf8ByteLength_(json) + 1};
+  return {pair: pair, json: json, bytes: utf8ByteLength_(json)};
 }
 
 function loadDiscovery_(props, key, cursor) {
@@ -252,8 +283,12 @@ function discoverBatch_(c, props, key, cursor, onFailure) {
 
   var items = saved ? saved.items : [];
   var more = !!(saved && saved.more);
-  var bytes = items.reduce(function (sum, entry) { return sum + entry.bytes; }, 0);
+  // Measure the batch as one JSON array: brackets and n - 1 separators.
+  var bytes = items.reduce(function (sum, entry, index) {
+    return sum + entry.bytes + (index ? 1 : 0);
+  }, 2);
   var finished = false;
+  var sameTime = [];
   while (Date.now() < until) {
     if (!iteration.hasNext()) {
       finished = true;
@@ -267,7 +302,14 @@ function discoverBatch_(c, props, key, cursor, onFailure) {
       var type = file.getMimeType();
       if (type !== PROMPT_TYPE && type !== 'text/plain') continue;
       var pair = [file.getLastUpdated().toISOString(), id];
-      if (compareCursor_(pair, cursor) <= 0) continue;
+      if (compareCursor_(pair, cursor) <= 0) {
+        // A file written later in the cursor's millisecond can sort before the
+        // cursor's ID. Offer such files again, outside the byte-limited batch.
+        if (pair[0] === cursor[0] && pair[1] !== cursor[1] && sameTime.length < MAX_SAME_TIME_RECHECKS) {
+          sameTime.push(pair);
+        }
+        continue;
+      }
       var index = discoveryIndex_(items, pair);
       // After dropping an item, keep a contiguous prefix even if a later,
       // smaller record would fit in the remaining bytes.
@@ -275,10 +317,10 @@ function discoverBatch_(c, props, key, cursor, onFailure) {
       if (index < items.length && compareCursor_(items[index].pair, pair) === 0) continue;
       var entry = discoveryEntry_(pair);
       if (entry.bytes + 2 > MAX_DISCOVERY_PROPERTY_BYTES) throw new Error('Drive file ID exceeds discovery capacity');
+      bytes += entry.bytes + (items.length ? 1 : 0);
       items.splice(index, 0, entry);
-      bytes += entry.bytes;
-      while (bytes > MAX_DISCOVERY_BATCH_BYTES) {
-        bytes -= items.pop().bytes;
+      while (items.length && bytes > MAX_DISCOVERY_BATCH_BYTES) {
+        bytes -= items.pop().bytes + (items.length ? 1 : 0);
         more = true;
       }
     } catch (err) {
@@ -288,7 +330,7 @@ function discoverBatch_(c, props, key, cursor, onFailure) {
 
   if (finished && !items.length) {
     if (saved) clearDiscovery_(props, key);
-    return {items: items, more: false};
+    return {items: items, more: false, sameTime: sameTime};
   }
   var token = finished ? null : iteration.getContinuationToken();
   if (!saveDiscovery_(props, key, saved, cursor, items, more, token)) {
@@ -296,7 +338,7 @@ function discoverBatch_(c, props, key, cursor, onFailure) {
     console.error(LOG_PREFIX + ': discovery continuation exceeded the property limit; resuming from cursor');
     return {interrupted: true};
   }
-  return finished ? {items: items, more: more} : {interrupted: true};
+  return finished ? {items: items, more: more, sameTime: sameTime} : {interrupted: true};
 }
 
 // A move into the folder need not change modifiedDate. Sweep IDs independently
@@ -352,16 +394,37 @@ function syncChatsLocked_(c) {
   var cursorKey = scope + '_CURSOR';
   var retryKey = scope + '_RETRY_IDS';
   var discoveryKey = scope + '_DISCOVERY';
-  var cursor = readCursor_(props, cursorKey);
-  var retryIds = new Set(loadRetryIds_(props, retryKey));
-  var attemptedRetries = new Set();
+  var deadLetterKey = scope + '_DEAD_LETTER';
+  var attemptPrefix = scope + '_ATTEMPT_';
   var summary = {
     scanned: 0, written: 0, added: 0, updated: 0, removed: 0, skipped: 0,
-    failed: 0, retried: 0, remainingRetries: 0, stoppedEarly: false, branch: c.BRANCH,
+    failed: 0, retried: 0, remainingRetries: 0, deadLettered: 0, stoppedEarly: false, branch: c.BRANCH,
     stateKey: scope
   };
 
+  var pausedUntil = Number(props.getProperty(GITHUB_PAUSE_KEY));
+  if (pausedUntil > Date.now() && pausedUntil <= Date.now() + MAX_RATE_LIMIT_PAUSE_MS) {
+    summary.stoppedEarly = true;
+    console.log(LOG_PREFIX + ': GitHub asked to wait; skipping this run until ' + new Date(pausedUntil).toISOString());
+    return summary;
+  }
+  if (props.getProperty(GITHUB_PAUSE_KEY) !== null) props.deleteProperty(GITHUB_PAUSE_KEY);
+
+  var cursor = readCursor_(props, cursorKey);
+  var retryIds = new Set(loadRetryIds_(props, retryKey));
+  var deadLetters = loadDeadLetters_(props, deadLetterKey);
+  var attemptedRetries = new Set();
+  warnOnPrefixChange_(c, props);
+
   var branchInfo = ensureBranch_(c);
+  if (branchInfo.created && (cursor[1] || props.getProperty(discoveryKey) !== null)) {
+    // A recreated branch starts from the default branch, so copy every file again.
+    console.error(LOG_PREFIX + ': WARNING branch ' + redactError_(c.BRANCH, c.GITHUB_TOKEN) +
+      ' was missing and has been created again; copying every file in the folder again');
+    cursor = EPOCH_CURSOR.slice();
+    props.deleteProperty(cursorKey);
+    clearDiscovery_(props, discoveryKey);
+  }
   var state = loadBranchState_(c, branchInfo.headCommitSha);
 
   // Retain only the IDs across writes that invalidate the Git tree snapshot.
@@ -371,8 +434,69 @@ function syncChatsLocked_(c) {
   var coveredIds = cursor[1] && (!sweep.nextAt || Date.now() >= sweep.nextAt) && !props.getProperty(discoveryKey)
     ? new Set(Object.keys(state.byDriveId)) : null;
 
+  function attemptKey(id) {
+    return attemptPrefix + id;
+  }
+
+  function clearAttempts(id) {
+    if (props.getProperty(attemptKey(id)) !== null) props.deleteProperty(attemptKey(id));
+  }
+
+  // Count failures per file. A file leaves the retry queue for the dead-letter
+  // list once it has failed MAX_FILE_ATTEMPTS times over at least
+  // DEAD_LETTER_AFTER_MS, so one bad file cannot hold the queue or the cursor.
+  function recordFailure(id) {
+    if (deadLetters.has(id)) return true;
+    var previous = readState_(props, attemptKey(id));
+    var now = Date.now();
+    var record = Array.isArray(previous) && typeof previous[0] === 'number' && typeof previous[1] === 'number'
+      ? [previous[0] + 1, previous[1]] : [1, now];
+    if (record[0] >= MAX_FILE_ATTEMPTS && now - record[1] >= DEAD_LETTER_AFTER_MS) {
+      moveToDeadLetter(id, record[0]);
+      return true;
+    }
+    if (!queueRetry_(props, retryKey, retryIds, id)) return false;
+    try {
+      props.setProperty(attemptKey(id), JSON.stringify(record));
+    } catch (err) {
+      console.error(LOG_PREFIX + ': WARNING could not save a failure count: ' + redactError_(err, c.GITHUB_TOKEN));
+    }
+    return true;
+  }
+
+  function moveToDeadLetter(id, attempts) {
+    deadLetters.delete(id);
+    deadLetters.add(id);
+    saveDeadLetters_(props, deadLetterKey, deadLetters);
+    if (retryIds.delete(id)) {
+      try {
+        saveRetryIds_(props, retryKey, Array.from(retryIds));
+      } catch (err) {
+        console.error(LOG_PREFIX + ': WARNING could not save the retry list: ' + redactError_(err, c.GITHUB_TOKEN));
+      }
+    }
+    clearAttempts(id);
+    summary.deadLettered++;
+    console.error(LOG_PREFIX + ': WARNING gave up retrying ' + redactError_(id, c.GITHUB_TOKEN) + ' after ' + attempts +
+      ' failed attempts; it is listed in ' + deadLetterKey + ' and is tried again when it changes in Drive');
+  }
+
+  function forgetFailures(id) {
+    clearAttempts(id);
+    if (deadLetters.delete(id)) saveDeadLetters_(props, deadLetterKey, deadLetters);
+  }
+
+  // A file that was copied stays copied even if its retry entry cannot be
+  // cleared: keep the ID queued so the next run retries it harmlessly.
   function removeRetry(id) {
-    if (retryIds.delete(id)) saveRetryIds_(props, retryKey, Array.from(retryIds));
+    forgetFailures(id);
+    if (!retryIds.delete(id)) return;
+    try {
+      saveRetryIds_(props, retryKey, Array.from(retryIds));
+    } catch (err) {
+      retryIds.add(id);
+      console.error(LOG_PREFIX + ': WARNING could not clear a retry entry; it will be retried next run: ' + redactError_(err, c.GITHUB_TOKEN));
+    }
   }
 
   function copy(id, retry) {
@@ -397,14 +521,16 @@ function syncChatsLocked_(c) {
       removeRetry(id);
       return true;
     } catch (err) {
-      invalidateBranchState_(state);
-      if (err && err.budgetExceeded) {
+      if (branchMayHaveChanged_(err)) invalidateBranchState_(state);
+      if (err && (err.budgetExceeded || err.rateLimited || err.branchMissing)) {
+        // Stop the run without counting a failure against this file.
+        if (!err.budgetExceeded) console.error(LOG_PREFIX + ': stopping this run: ' + redactError_(err, c.GITHUB_TOKEN));
         summary.stoppedEarly = true;
         return false;
       }
       summary.failed++;
       logFileError_(id, file, err, c.GITHUB_TOKEN);
-      return queueRetry_(props, retryKey, retryIds, id);
+      return recordFailure(id);
     }
   }
 
@@ -422,37 +548,64 @@ function syncChatsLocked_(c) {
   }
   if (attempted.length) {
     attempted.forEach(function (id) { retryIds.delete(id); retryIds.add(id); });
-    saveRetryIds_(props, retryKey, Array.from(retryIds));
+    try {
+      saveRetryIds_(props, retryKey, Array.from(retryIds));
+    } catch (err) {
+      // Rotation only changes the order; the stored list is still valid.
+      console.error(LOG_PREFIX + ': WARNING could not save the rotated retry order: ' + redactError_(err, c.GITHUB_TOKEN));
+    }
   }
 
+  var handled = new Set();
   while (!summary.stoppedEarly && !outOfTime_(c)) {
     var batch = discoverBatch_(c, props, discoveryKey, cursor, function (id, file, err) {
       summary.scanned++;
       summary.failed++;
       logFileError_(id || 'unknown', file, err, c.GITHUB_TOKEN);
-      return id && queueRetry_(props, retryKey, retryIds, id);
+      // A file whose ID cannot be read cannot be queued; skip it rather than
+      // holding the scan at this file for good.
+      return id ? recordFailure(id) : true;
     });
     if (batch.blocked || batch.interrupted) {
       summary.stoppedEarly = true;
       break;
     }
+    var sameTime = batch.sameTime || [];
+    for (var k = 0; k < sameTime.length && !summary.stoppedEarly; k++) {
+      var sameId = sameTime[k][1];
+      if (handled.has(sameId) || attemptedRetries.has(sameId)) continue;
+      if (outOfTime_(c)) {
+        summary.stoppedEarly = true;
+        break;
+      }
+      summary.scanned++;
+      handled.add(sameId);
+      if (!copy(sameId, retryIds.has(sameId))) summary.stoppedEarly = true;
+    }
+    if (summary.stoppedEarly) break;
+    var advanced = false;
     for (var i = 0; i < batch.items.length; i++) {
       var pair = batch.items[i].pair;
       if (outOfTime_(c)) {
         summary.stoppedEarly = true;
         break;
       }
+      if (handled.has(pair[1]) && compareCursor_(pair, cursor) <= 0) continue;
       summary.scanned++;
       if (!attemptedRetries.has(pair[1]) && !copy(pair[1], retryIds.has(pair[1]))) {
         summary.stoppedEarly = true;
         break;
       }
-      cursor = pair;
-      props.setProperty(cursorKey, JSON.stringify(cursor));
+      handled.add(pair[1]);
+      if (compareCursor_(pair, cursor) > 0) {
+        cursor = pair;
+        advanced = true;
+        props.setProperty(cursorKey, JSON.stringify(cursor));
+      }
     }
     if (summary.stoppedEarly) break;
     if (batch.items.length || batch.slot !== undefined) clearDiscovery_(props, discoveryKey);
-    if (!batch.more) break;
+    if (!batch.more || !advanced) break;
   }
 
   if (coveredIds && !summary.stoppedEarly) {
@@ -464,9 +617,10 @@ function syncChatsLocked_(c) {
         summary.scanned++;
         summary.failed++;
         logFileError_('unknown', file, err, c.GITHUB_TOKEN);
-        return false;
+        // As in normal discovery, skip an unreadable ID without starving later files.
+        return true;
       }
-      if (coveredIds.has(id) || retryIds.has(id)) return true;
+      if (coveredIds.has(id) || retryIds.has(id) || deadLetters.has(id)) return true;
       summary.scanned++;
       return copy(id, false);
     });
@@ -475,7 +629,8 @@ function syncChatsLocked_(c) {
   if (outOfTime_(c)) summary.stoppedEarly = true;
   summary.remainingRetries = retryIds.size;
   console.log(LOG_PREFIX + ': ' + summary.written + ' Drive files written to ' + redactError_(c.BRANCH, c.GITHUB_TOKEN) +
-    ', ' + summary.failed + ' failed (' + summary.remainingRetries + ' queued for retry)' +
+    ', ' + summary.failed + ' failed (' + summary.remainingRetries + ' queued for retry' +
+    (deadLetters.size ? ', ' + deadLetters.size + ' given up' : '') + ')' +
     (summary.stoppedEarly ? ' (incomplete; will resume)' : '') + '; state: ' + scope);
   return summary;
 }
@@ -605,26 +760,33 @@ function ensureBranch_(c) {
   }
 
   var refBase = API + '/repos/' + c.REPO + '/git/ref/heads/';
+  function existingBranch(res) {
+    var existingSha = res.json && res.json.object && res.json.object.sha;
+    if (!existingSha) throw new Error('Branch ref response missing commit SHA for ' + c.BRANCH);
+    return {defaultBranch: defaultBranch, headCommitSha: existingSha, created: false};
+  }
   var existing = gh_(c, 'get', refBase + encodePath_(c.BRANCH), null, [200, 404, 409]);
   if (existing.code === 409) {
     throw new Error('Default branch ' + defaultBranch + ' has no commits yet; initialize the repository first');
   }
-  if (existing.code === 200) {
-    var existingSha = existing.json && existing.json.object && existing.json.object.sha;
-    if (!existingSha) throw new Error('Branch ref response missing commit SHA for ' + c.BRANCH);
-    return {defaultBranch: defaultBranch, headCommitSha: existingSha};
-  }
+  if (existing.code === 200) return existingBranch(existing);
 
   var baseRef = gh_(c, 'get', refBase + encodePath_(defaultBranch), null, [200, 404, 409]);
   if (baseRef.code !== 200 || !baseRef.json || !baseRef.json.object || !baseRef.json.object.sha) {
     throw new Error('Default branch ' + defaultBranch + ' has no commits yet; initialize the repository first');
   }
   var baseSha = baseRef.json.object.sha;
-  gh_(c, 'post', API + '/repos/' + c.REPO + '/git/refs', {
+  var createdRef = gh_(c, 'post', API + '/repos/' + c.REPO + '/git/refs', {
     ref: 'refs/heads/' + c.BRANCH,
     sha: baseSha
-  }, [201]);
-  return {defaultBranch: defaultBranch, headCommitSha: baseSha};
+  }, [201, 422]);
+  if (createdRef.code === 422) {
+    // Someone else may have created the branch since the lookup above; use it.
+    var raced = gh_(c, 'get', refBase + encodePath_(c.BRANCH), null, [200, 404]);
+    if (raced.code === 200) return existingBranch(raced);
+    throw new Error('GitHub refused to create branch ' + c.BRANCH + ' (HTTP 422)');
+  }
+  return {defaultBranch: defaultBranch, headCommitSha: baseSha, created: true};
 }
 
 /**
@@ -842,7 +1004,12 @@ function sanitizeTitle_(title) {
  * @returns {void}
  */
 function refreshBranchState_(c, state) {
-  var refRes = gh_(c, 'get', API + '/repos/' + c.REPO + '/git/ref/heads/' + encodePath_(c.BRANCH), null, [200]);
+  var refRes = gh_(c, 'get', API + '/repos/' + c.REPO + '/git/ref/heads/' + encodePath_(c.BRANCH), null, [200, 404]);
+  if (refRes.code === 404) {
+    var missing = new Error('Branch ' + c.BRANCH + ' no longer exists; the next run creates it again');
+    missing.branchMissing = true;
+    throw missing;
+  }
   var headSha = refRes.json && refRes.json.object && refRes.json.object.sha;
   if (!headSha) {
     throw new Error('Could not resolve HEAD commit SHA for branch ' + c.BRANCH);
@@ -1158,6 +1325,14 @@ function createBlob_(c, bytes) {
   return res.json.sha;
 }
 
+// Only a failed GitHub request can mean that the branch moved under this run.
+// Drive errors, local errors, time-budget stops, rate limits and auth or
+// validation answers (400, 401, 403) leave the loaded tree accurate.
+function branchMayHaveChanged_(err) {
+  if (!err || !err.githubRequest || err.rateLimited) return false;
+  return [400, 401, 403].indexOf(err.statusCode) < 0;
+}
+
 function invalidateBranchState_(state) {
   state.headCommitSha = null;
   state.headTreeSha = null;
@@ -1281,7 +1456,13 @@ function gh_(c, method, url, body, ok) {
     opt.contentType = 'application/json';
     opt.payload = JSON.stringify(body);
   }
-  var r = UrlFetchApp.fetch(url, opt);
+  var r;
+  try {
+    r = UrlFetchApp.fetch(url, opt);
+  } catch (fetchErr) {
+    if (fetchErr && typeof fetchErr === 'object') fetchErr.githubRequest = true;
+    throw fetchErr;
+  }
   var code = r.getResponseCode();
   if (ok.indexOf(code) < 0) {
     var err = new Error(
@@ -1289,6 +1470,13 @@ function gh_(c, method, url, body, ok) {
       ': HTTP ' + code + ' ' + redactError_(r.getContentText(), c.GITHUB_TOKEN)
     );
     err.statusCode = code;
+    err.githubRequest = true;
+    var wait = rateLimitWaitMs_(code, r);
+    if (wait !== null) {
+      err.rateLimited = true;
+      err.retryAfterMs = wait;
+      pauseGitHub_(wait);
+    }
     throw err;
   }
   var json = null;
@@ -1298,6 +1486,53 @@ function gh_(c, method, url, body, ok) {
     json = null;
   }
   return {code: code, json: json};
+}
+
+/**
+ * Decide whether a failed GitHub response is a rate limit and how long to wait.
+ * Uses headers, not message text: 429 always counts; 403 counts only with
+ * `Retry-After` or `x-ratelimit-remaining: 0`.
+ *
+ * @param {number} code HTTP status code.
+ * @param {{getAllHeaders?: function(): Object}} r UrlFetchApp response.
+ * @returns {number|null} Milliseconds to wait, or null when this is not a rate limit.
+ */
+function rateLimitWaitMs_(code, r) {
+  if (code !== 429 && code !== 403) return null;
+  var headers = {};
+  try {
+    headers = (typeof r.getAllHeaders === 'function' && r.getAllHeaders()) || {};
+  } catch (ignored) {
+    headers = {};
+  }
+  function header(name) {
+    for (var key in headers) {
+      if (Object.prototype.hasOwnProperty.call(headers, key) && key.toLowerCase() === name) {
+        var value = headers[key];
+        return String(Array.isArray(value) ? value[0] : value).trim();
+      }
+    }
+    return null;
+  }
+  var retryAfter = header('retry-after');
+  var remaining = header('x-ratelimit-remaining');
+  var reset = header('x-ratelimit-reset');
+  if (code === 403 && retryAfter === null && remaining !== '0') return null;
+  var wait = DEFAULT_RATE_LIMIT_PAUSE_MS;
+  if (retryAfter !== null && /^\d+$/.test(retryAfter)) {
+    wait = Number(retryAfter) * 1000;
+  } else if (remaining === '0' && reset !== null && /^\d+$/.test(reset)) {
+    wait = Number(reset) * 1000 - Date.now();
+  }
+  return Math.min(MAX_RATE_LIMIT_PAUSE_MS, Math.max(1000, wait));
+}
+
+function pauseGitHub_(waitMs) {
+  try {
+    PropertiesService.getScriptProperties().setProperty(GITHUB_PAUSE_KEY, String(Date.now() + waitMs));
+  } catch (ignored) {
+    // The current run still stops; the next run asks GitHub again.
+  }
 }
 
 /**
@@ -1382,9 +1617,73 @@ function parseLastSync_(raw) {
 
 function loadRetryIds_(props, key) {
   var raw = readState_(props, key);
-  return Array.isArray(raw)
+  var ids = Array.isArray(raw)
     ? Array.from(new Set(raw.filter(function (id) { return typeof id === 'string' && id; })))
     : [];
+  return fitIds_(ids, MAX_RETRY_PROPERTY_BYTES, key);
+}
+
+// Keep the longest prefix of `ids` that fits the property limit, so a list saved
+// by an older version (or edited by hand) cannot make every later save fail.
+function fitIds_(ids, limit, key) {
+  if (utf8ByteLength_(JSON.stringify(ids)) <= limit) return ids;
+  var kept = [];
+  var bytes = 2;
+  for (var i = 0; i < ids.length; i++) {
+    var extra = utf8ByteLength_(JSON.stringify(ids[i])) + (kept.length ? 1 : 0);
+    if (bytes + extra > limit) break;
+    kept.push(ids[i]);
+    bytes += extra;
+  }
+  console.error(LOG_PREFIX + ': WARNING ' + key + ' was over its size limit; kept ' + kept.length + ' of ' +
+    ids.length + ' entries (the others are copied again when they change in Drive)');
+  return kept;
+}
+
+function loadDeadLetters_(props, key) {
+  var raw = readState_(props, key);
+  var ids = Array.isArray(raw) ? raw.filter(function (id) { return typeof id === 'string' && id; }) : [];
+  return new Set(fitIds_(ids, MAX_DEAD_LETTER_PROPERTY_BYTES, key));
+}
+
+// The dead-letter list is a record, not a queue: when it is full the oldest
+// entries are dropped (and logged) so the newest give-ups are always saved.
+function saveDeadLetters_(props, key, deadLetters) {
+  var ids = Array.from(deadLetters);
+  var dropped = 0;
+  while (ids.length && utf8ByteLength_(JSON.stringify(ids)) > MAX_DEAD_LETTER_PROPERTY_BYTES) {
+    deadLetters.delete(ids.shift());
+    dropped++;
+  }
+  if (dropped) console.error(LOG_PREFIX + ': WARNING ' + key + ' is full; dropped the ' + dropped + ' oldest entries');
+  try {
+    if (ids.length) props.setProperty(key, JSON.stringify(ids));
+    else props.deleteProperty(key);
+  } catch (err) {
+    console.error(LOG_PREFIX + ': WARNING could not save ' + key + ': ' + redactError_(err));
+  }
+}
+
+function prefixStateKey_(c) {
+  var scope = JSON.stringify([c.FOLDER_ID, c.REPO.toLowerCase(), c.BRANCH]);
+  return 'SYNC_PREFIX_' + hex_(Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256, Utilities.newBlob(scope).getBytes()
+  ));
+}
+
+// Changing OUTPUT_PREFIX starts new sync state. Files under the old prefix stay
+// on the branch and are no longer updated, so say so once when it happens.
+function warnOnPrefixChange_(c, props) {
+  var key = prefixStateKey_(c);
+  var previous = props.getProperty(key);
+  if (previous === c.OUTPUT_PREFIX) return;
+  if (previous !== null) {
+    console.error(LOG_PREFIX + ': WARNING OUTPUT_PREFIX changed from "' + redactError_(previous, c.GITHUB_TOKEN) +
+      '" to "' + redactError_(c.OUTPUT_PREFIX, c.GITHUB_TOKEN) + '"; files under the old prefix stay on ' +
+      redactError_(c.BRANCH, c.GITHUB_TOKEN) + ' and are no longer updated or removed. ' +
+      'Delete them on GitHub, or set OUTPUT_PREFIX back.');
+  }
+  props.setProperty(key, c.OUTPUT_PREFIX);
 }
 
 function saveRetryIds_(props, key, ids) {
@@ -1415,6 +1714,10 @@ function isInFolder_(file, folderId) {
 
 /**
  * Detect whether a Drive lookup error indicates that the file no longer exists.
+ * Apps Script words Drive errors in the account's language, so this only
+ * recognises English messages. It is a shortcut: a missing file reported in
+ * another language fails like any other error and leaves the retry queue under
+ * the attempt limit, so correctness does not depend on the message text.
  *
  * @param {*} err Caught error value.
  * @returns {boolean} `true` when the error message indicates a missing file.

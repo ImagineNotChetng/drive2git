@@ -34,4 +34,6 @@ Chat records often contain sensitive prompts, code, or pasted documents. Sync th
 If you discover a security vulnerability (such as secret leakage, path traversal, or default-branch bypass):
 
 1. Do **not** post real tokens, Drive IDs, or private chat payloads in a public issue.
-2. Report the issue privately to the repository maintainer via GitHub Security Advisories (if available) or direct maintainer contact, including minimal synthetic reproduction steps.
+2. Report it privately through the repository's
+   [private vulnerability reporting form](https://github.com/javadzareei/drive2git/security/advisories/new),
+   including minimal synthetic reproduction steps.

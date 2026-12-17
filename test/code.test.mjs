@@ -515,6 +515,102 @@ test("renaming a chat or paste in Drive moves files atomically without leaving s
   assert.equal(files["aistudio/chats/README.md"].toString("utf8"), "User note that should never be removed\n");
 });
 
+test("sync finds a chat moved into the folder behind the cursor without replaying known files", () => {
+  let now = 0;
+  const recent = createMockDriveFile({
+    id: "RECENT", name: "Recent", content: "{}", lastUpdated: "2026-12-02T10:00:00Z",
+  });
+  const moved = createMockDriveFile({
+    id: "MOVED", name: "Older", content: '{"version":1}', parents: ["ELSEWHERE"],
+    lastUpdated: "2026-11-01T10:00:00Z",
+  });
+  const drive = createMockDrive(FOLDER, [recent, moved]);
+  const github = createMockGitHub();
+  const { ctx, store } = loadScript({ driveApp: drive.DriveApp, github: github.fetch, nowFn: () => now });
+
+  assert.equal(ctx.syncChats().written, 1);
+  const cursor = store[fieldKey(ctx, "CURSOR")];
+  recent.getBlob = () => assert.fail("a known ID should not need a content read");
+  moved._state.parents = [FOLDER];
+
+  const result = ctx.syncChats();
+  assert.equal(result.written, 1);
+  assert.equal(result.failed, 0);
+  assert.equal(store[fieldKey(ctx, "CURSOR")], cursor);
+  const files = github.getBranchFiles("drive2git-sync");
+  assert.equal(files["aistudio/chats/older--MOVED.json"].toString(), '{"version":1}');
+  assert.ok(files["aistudio/chats/older--MOVED.md"]);
+
+  const queries = drive.queries.length;
+  assert.equal(ctx.syncChats().written, 0);
+  assert.equal(drive.queries.length, queries + 1); // incremental search only
+  now += 24 * 60 * 60 * 1000;
+  assert.equal(ctx.syncChats().scanned, 0);
+  assert.equal(drive.queries.length, queries + 3); // periodic ID check ran again
+});
+
+test("reconciliation resumes a partial folder scan and rechecks membership before copying", () => {
+  let now = 0;
+  const file = (id) => createMockDriveFile({
+    id, name: id, content: "example", mimeType: "text/plain", lastUpdated: "2026-11-01T10:00:00Z",
+  });
+  const drive = createMockDrive(FOLDER, [file("RECENT")]);
+  const github = createMockGitHub({
+    onRequest(req) {
+      if (req.method === "put" && req.urlNoQuery.includes("--FIRST")) now += 240_000;
+      return null;
+    },
+  });
+  const { ctx, store } = loadScript({ driveApp: drive.DriveApp, github: github.fetch, nowFn: () => now });
+  assert.equal(ctx.syncChats().written, 1);
+  const cursor = store[fieldKey(ctx, "CURSOR")];
+  const movedOut = file("GONE");
+  for (const item of [file("FIRST"), movedOut, file("LAST")]) drive.addFile(item);
+  const partial = ctx.syncChats();
+  assert.equal(partial.written, 1);
+  assert.equal(partial.stoppedEarly, true);
+  const queries = drive.queries.length;
+  movedOut._state.parents = ["ELSEWHERE"];
+
+  const resumed = ctx.syncChats();
+  assert.equal(resumed.written, 1);
+  assert.equal(resumed.stoppedEarly, false);
+  assert.equal(drive.queries.length, queries + 1); // only the regular scan restarted
+  assert.equal(store[fieldKey(ctx, "CURSOR")], cursor);
+  const files = github.getBranchFiles("drive2git-sync");
+  assert.ok(files["aistudio/pastes/last--LAST.txt"]);
+  assert.equal(files["aistudio/pastes/gone--GONE.txt"], undefined);
+});
+
+test("an expired reconciliation token restarts safely and missed IDs use the normal retry queue", () => {
+  const drive = createMockDrive(FOLDER, [
+    createMockDriveFile({ id: "RECENT", name: "Recent", content: "{}", lastUpdated: "2026-12-02T10:00:00Z" }),
+  ]);
+  let unavailable = true;
+  const github = createMockGitHub({
+    onRequest(req) {
+      if (unavailable && req.method === "put") return [503, { message: "Try later" }];
+      return null;
+    },
+  });
+  const { ctx, store } = loadScript({ driveApp: drive.DriveApp, github: github.fetch });
+  assert.equal(ctx.syncChats().written, 1);
+  const cursor = store[fieldKey(ctx, "CURSOR")];
+  store[fieldKey(ctx, "RECONCILE")] = JSON.stringify({ token: "expired" });
+  drive.addFile(createMockDriveFile({
+    id: "OLD", name: "Old", content: "text", mimeType: "text/plain", lastUpdated: "2026-11-01T10:00:00Z",
+  }));
+
+  assert.equal(ctx.syncChats().failed, 1);
+  assert.deepEqual(JSON.parse(retryJson(store)), ["OLD"]);
+  unavailable = false;
+  const retry = ctx.syncChats();
+  assert.equal(retry.retried, 1);
+  assert.equal(retry.written, 1);
+  assert.equal(retry.remainingRetries, 0);
+  assert.equal(store[fieldKey(ctx, "CURSOR")], cursor);
+});
+
 test("custom OUTPUT_PREFIX routes chats, pastes, and Markdown record paths", () => {
   const chat = createMockDriveFile({
     id: "PREFIX_1",

@@ -23,7 +23,7 @@
  *   ALLOW_PUBLIC_DESTINATION  set to "true" to allow copies to a public repository
  *
  * Managed automatically by the script:
- *   SYNC_STATE_<digest>_*    Cursor, retry IDs, and optional Drive discovery checkpoint
+ *   SYNC_STATE_<digest>_*    Cursor, retry IDs, discovery checkpoint and ID sweep
  */
 
 var LOG_PREFIX = 'drive2git';
@@ -299,6 +299,41 @@ function discoverBatch_(c, props, key, cursor, onFailure) {
   return finished ? {items: items, more: more} : {interrupted: true};
 }
 
+// A move into the folder need not change modifiedDate. Sweep IDs independently
+// of the ordered copy cursor, after normal discovery and retries have run.
+function reconcileMissing_(c, props, key, token, visit) {
+  var until = c.deadline - COPY_RESERVE_MS;
+  if (Date.now() >= until) return false;
+  var files;
+  if (token) {
+    try {
+      files = DriveApp.continueFileIterator(token);
+    } catch (err) {
+      // An expired token is safe to restart: the branch already indexes copied IDs.
+      props.deleteProperty(key);
+    }
+  }
+  if (!files) {
+    if (Date.now() >= until) return false;
+    files = DriveApp.getFolderById(c.FOLDER_ID).searchFiles(
+      "trashed = false and (mimeType = '" + PROMPT_TYPE + "' or mimeType = 'text/plain')"
+    );
+  }
+  while (Date.now() < until) {
+    if (!files.hasNext()) {
+      props.setProperty(key, JSON.stringify({nextAt: Date.now() + 24 * 60 * 60 * 1000}));
+      return true;
+    }
+    if (Date.now() >= until) break;
+    // Do not checkpoint beyond a file that could not be copied or queued.
+    if (!visit(files.next())) return false;
+  }
+  var checkpoint = JSON.stringify({token: files.getContinuationToken()});
+  if (utf8ByteLength_(checkpoint) <= MAX_DISCOVERY_PROPERTY_BYTES) props.setProperty(key, checkpoint);
+  else props.deleteProperty(key);
+  return false;
+}
+
 function getFolderFile_(folderId, id) {
   var file;
   try {
@@ -329,11 +364,19 @@ function syncChatsLocked_(c) {
   var branchInfo = ensureBranch_(c);
   var state = loadBranchState_(c, branchInfo.headCommitSha);
 
+  // Retain only the IDs across writes that invalidate the Git tree snapshot.
+  // Do not re-enumerate the folder while draining a saved discovery batch.
+  var reconcileKey = scope + '_RECONCILE';
+  var sweep = readState_(props, reconcileKey) || {};
+  var coveredIds = cursor[1] && (!sweep.nextAt || Date.now() >= sweep.nextAt) && !props.getProperty(discoveryKey)
+    ? new Set(Object.keys(state.byDriveId)) : null;
+
   function removeRetry(id) {
     if (retryIds.delete(id)) saveRetryIds_(props, retryKey, Array.from(retryIds));
   }
 
   function copy(id, retry) {
+    if (coveredIds) coveredIds.add(id);
     var file = null;
     try {
       assertTimeRemaining_(c);
@@ -410,6 +453,23 @@ function syncChatsLocked_(c) {
     if (summary.stoppedEarly) break;
     if (batch.items.length || batch.slot !== undefined) clearDiscovery_(props, discoveryKey);
     if (!batch.more) break;
+  }
+
+  if (coveredIds && !summary.stoppedEarly) {
+    summary.stoppedEarly = !reconcileMissing_(c, props, reconcileKey, sweep.token, function (file) {
+      var id;
+      try {
+        id = file.getId();
+      } catch (err) {
+        summary.scanned++;
+        summary.failed++;
+        logFileError_('unknown', file, err, c.GITHUB_TOKEN);
+        return false;
+      }
+      if (coveredIds.has(id) || retryIds.has(id)) return true;
+      summary.scanned++;
+      return copy(id, false);
+    });
   }
 
   if (outOfTime_(c)) summary.stoppedEarly = true;

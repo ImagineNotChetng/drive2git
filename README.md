@@ -62,7 +62,8 @@ node examples/local-demo.mjs
    The script logs a `SYNC_STATE_<digest>` prefix for the configured Drive folder, repository, branch,
    and output prefix. Scoped `_CURSOR`, `_RETRY_IDS`, and temporary `_DISCOVERY` properties
    (with `_DISCOVERY_*` pages) track the last completed or queued `[modifiedTime, fileId]`, the
-   retry queue, and pending or completed discovery batches. A new combination starts a full
+   retry queue, and pending or completed discovery batches. `_RECONCILE` stores a folder scan
+   continuation or the next time to check for missing IDs. A new combination starts a full
    backfill. Returning to a previous combination resumes its own state. The first run after upgrading from global `LAST_SYNC` and `RETRY_IDS` also backfills
    the current folder. Old keys are left in place.
 
@@ -70,7 +71,7 @@ node examples/local-demo.mjs
    branch and output prefix to continue writing to the same destination.
 
    To remove obsolete state, stop the trigger and delete only the `_CURSOR`, `_RETRY_IDS`,
-   `_DISCOVERY`, and `_DISCOVERY_*` keys for the obsolete prefix in **Project Settings -> Script
+   `_RECONCILE`, `_DISCOVERY`, and `_DISCOVERY_*` keys for the obsolete prefix in **Project Settings -> Script
    properties**. Delete the legacy global keys after the upgraded run has covered the folder. Keep the current queue
    when you only want to force a rescan.
 
@@ -139,7 +140,10 @@ sync branch and preserves history. Reserve the output paths for the sync script.
   discovery batch is kept until its candidates are handled, including files that share a modification
   time. Large backfills that exceed the 128,000-byte batch cap need an additional scan from the
   cursor. Discovery also restarts at the cursor if the continuation expires or cannot fit.
-  Use a full rescan for files that appear late with modification times older than the active cursor.
+  After backfill, a periodic folder scan checks for missing Drive IDs even if a file was moved
+  or restored with an old modification time. It runs after normal sync, resumes across runs if
+  necessary, and becomes due again 24 hours after completion. Use a full rescan if you need
+  an immediate check or want to recheck the contents of previously archived IDs.
 - **Thoughts**: model thoughts (`isThought: true` or `parts[].thought: true`) are omitted from `.md` files for readability, while preserved verbatim in the `.json` record.
 
 ## Troubleshooting
@@ -148,7 +152,7 @@ sync branch and preserves history. Reserve the output paths for the sync script.
 - **`Default branch ... has no commits yet`**: initialize the repository with at least one commit (e.g., a `README.md`) before running `setup()`.
 - **`HTTP 401` or `HTTP 403` from GitHub**: check that `GITHUB_TOKEN` has not expired and has **Contents: Read and write** on the exact repository in `REPO`.
 - **A single chat failed to sync**: check **Executions** for the per-file error log. Its Drive ID is retried from the scoped queue when space was available. Otherwise the scan returns to it from the cursor.
-- **Force a full rescan**: stop the timer, delete the active prefix’s `_CURSOR`, `_DISCOVERY`, and `_DISCOVERY_*` properties in **Project Settings -> Script properties**, and run `setup()`. Because unchanged files match their Git blob SHA-1, only missing, changed, or renamed files will be committed.
+- **Force a full rescan**: stop the timer, delete the active prefix’s `_CURSOR`, `_RECONCILE`, `_DISCOVERY`, and `_DISCOVERY_*` properties in **Project Settings -> Script properties**, and run `setup()`. Because unchanged files match their Git blob SHA-1, only missing, changed, or renamed files will be committed.
 - **Rotating an expiring token**: generate a new fine-grained PAT in GitHub, overwrite `GITHUB_TOKEN` in Script Properties, run `syncChats()` once to verify, then revoke the old token.
 
 ## Security

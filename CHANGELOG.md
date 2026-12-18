@@ -7,6 +7,7 @@
 - A file that synced is no longer counted as failed when its retry entry cannot be cleared; the entry stays and the next run retries it.
 - A failed save of the reordered retry list is logged as a warning instead of stopping the run.
 - A file that fails 5 times over at least a day moves from the retry queue to a dead-letter list, so one bad file can no longer hold the sync. It is tried again when it changes in Drive.
+- A retry now recognizes a wrapped Drive “File not found” message while preserving existing GitHub copies and their history.
 - A file whose Drive ID cannot be read is logged and skipped instead of stopping the scan at that file.
 - A GitHub rate limit (`429`, or `403` with `Retry-After` or `x-ratelimit-remaining: 0`) stops the run without counting against the file, and later runs wait until the time GitHub gave.
 - A deleted sync branch stops the run that notices it; the next run creates the branch again and copies every file again.

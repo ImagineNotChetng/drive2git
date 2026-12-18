@@ -138,8 +138,10 @@ the current account. If someone else installed a timer, they must remove it from
 3. Revoke the fine-grained token in GitHub **Settings -> Developer settings -> Personal access tokens**.
 
 Trashing, moving, or deleting a Drive file stops future copies when the script observes that change.
-Copies already in GitHub and their commit history remain. A rename moves the managed paths on the
-sync branch and preserves history. Reserve the output paths for the sync script.
+For a previously synced chat, both the JSON and Markdown copies and their commit history remain
+on GitHub, even if the script finds the change while retrying the file. Renaming a chat in the
+watched folder moves both paths in a single commit and preserves earlier revisions. Reserve
+the output paths for the sync script.
 
 ## Limits and quotas
 

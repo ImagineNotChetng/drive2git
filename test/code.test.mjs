@@ -434,6 +434,58 @@ test("retry queue drops trashed, moved, or deleted files cleanly", () => {
   assert.equal(retryJson(store), undefined);
 });
 
+for (const state of ["trashed", "moved", "deleted", "wrapped not-found"]) {
+  test(`a ${state} chat leaves both synced copies and their history intact`, () => {
+    const chat = createMockDriveFile({
+      id: "KEPT_1",
+      name: "Keep",
+      content: JSON.stringify({ chunkedPrompt: { chunks: [{ role: "user", text: "Sample" }] } }),
+      mimeType: PROMPT_MIME,
+      lastUpdated: "2026-12-01T10:00:00.000Z",
+    });
+    const drive = createMockDrive(FOLDER, [chat]);
+    const gh = createMockGitHub({ initialFiles: { "README.md": "repo\n" } });
+    const { ctx, store } = loadScript({ github: gh.fetch, driveApp: drive.DriveApp });
+    const branch = "drive2git-sync";
+    assert.equal(ctx.syncChats().added, 2);
+    const files = gh.getBranchFiles(branch);
+    const history = gh.getCommitLog(branch);
+    assert.ok(files["aistudio/chats/keep--KEPT_1.json"]);
+    assert.ok(files["aistudio/chats/keep--KEPT_1.md"]);
+
+    if (state === "trashed") chat._state.trashed = true;
+    if (state === "moved") chat._state.parents = ["OTHER_FOLDER"];
+    if (state === "deleted" || state === "wrapped not-found") drive.files.pop();
+    if (state === "wrapped not-found") {
+      drive.DriveApp.getFileById = () => { throw new Error("Drive lookup failed: File not found: KEPT_1"); };
+    }
+
+    // Exercise both discovery and the explicit lookup of a previously queued ID.
+    store[fieldKey(ctx, "RETRY_IDS")] = JSON.stringify([chat.getId()]);
+    const result = ctx.syncChats();
+    assert.equal(result.failed, 0);
+    assert.equal(result.remainingRetries, 0);
+    assert.equal(result.removed, 0);
+    assert.deepEqual(gh.getBranchFiles(branch), files);
+    assert.deepEqual(gh.getCommitLog(branch), history);
+  });
+}
+
+test("a wrapped not-found message does not hide a permission or rate-limit failure", () => {
+  const { ctx } = loadScript();
+  for (const message of [
+    "Access denied: File not found: SAMPLE",
+    "403 Forbidden: File not found: SAMPLE",
+    "429 Too Many Requests: File not found: SAMPLE",
+    "Profile not found: SAMPLE",
+  ]) {
+    assert.equal(ctx.isNotFoundError_(new Error(message)), false, message);
+  }
+  const message = "Lookup failed: File not found: SAMPLE";
+  assert.equal(ctx.isNotFoundError_({ statusCode: 403, message }), false);
+  assert.equal(ctx.isNotFoundError_({ code: 429, message }), false);
+});
+
 test("renaming a chat or paste in Drive moves files atomically without leaving stale copies", () => {
   const chatContent = JSON.stringify({
     chunkedPrompt: { chunks: [{ role: "user", text: "Architecture discussion" }] },

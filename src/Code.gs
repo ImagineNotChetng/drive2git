@@ -1724,8 +1724,11 @@ function isInFolder_(file, folderId) {
  */
 function isNotFoundError_(err) {
   var msg = err && err.message ? String(err.message) : String(err);
-  return !/permission|access denied|not authorized/i.test(msg) &&
-    (/no item with the given id could be found/i.test(msg) || /^file not found(?::|$)/i.test(msg));
+  var status = err && Number(err.statusCode || err.code);
+  if (status === 403 || status === 429 || /permission|access denied|not authorized|forbidden|too many requests/i.test(msg)) {
+    return false;
+  }
+  return /no item with the given id could be found|\bfile not found\b/i.test(msg);
 }
 
 /**

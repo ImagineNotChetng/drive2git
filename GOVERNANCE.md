@@ -60,10 +60,29 @@ drive2git is not published to a package registry. You install it by copying
 `src/Code.gs` and `src/appsscript.json` into your own Google Apps Script
 project, as the README describes.
 Versions and their changes are recorded in [CHANGELOG.md](CHANGELOG.md), and
-only the maintainer decides when a version is cut. For each version the
+only the maintainer decides when a version is cut. CONTRIBUTORS.md is refreshed
+before each version. For each version the
 maintainer publishes a GitHub release with GitHub's generated release notes,
 which name the author of every pull request merged since the last version and
 list first-time contributors.
+
+## Recognition
+
+Every contribution counts, not only code: bug reports, reviews, tests,
+documentation and helpful discussion.
+
+- [CONTRIBUTORS.md](CONTRIBUTORS.md) lists everyone whose pull request has been
+  merged, and everyone who has reported an issue or reviewed a pull request,
+  with links to their work. It is generated from the repository's public
+  history and refreshed before each release.
+- Release notes name the author of every pull request in that release.
+- Contributors who come back regularly may be invited to review related pull
+  requests or to give early feedback on proposals. Repository permissions
+  (such as triage or write access) are granted only by the maintainer, case by
+  case, and are never automatic.
+- Recognition uses only public GitHub usernames and links. To be left out of
+  CONTRIBUTORS.md, or listed differently, open an issue or say so in a pull
+  request.
 
 ## Security
 

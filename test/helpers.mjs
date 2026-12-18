@@ -454,7 +454,7 @@ export function createMockGitHub({
         refs.set(branch, newCommitSha);
         return respond(existingSha ? 200 : 201, {
           content: { path: relPath, sha: newBlobSha },
-          commit: { sha: newCommitSha, tree: { sha: newTreeSha } },
+          commit: { sha: newCommitSha, tree: { sha: newTreeSha }, parents: [{ sha: commitSha }] },
         });
       }
     }

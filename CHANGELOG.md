@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.0 (2026-12-18)
+
+First tagged release. 0.1.0 was described here but never tagged, so this is the first version with a GitHub release. drive2git is a Google Apps Script and is not published to a package index: copy `src/Code.gs` and `src/appsscript.json` from this release into your Apps Script project, as the README describes.
+
 - Errors leaving the script lock keep their redacted stack frames, HTTP status and sync failure flags.
 - The folder check now treats a file whose parents cannot be read as outside the folder.
 - Log messages remove more credential shapes (URL-encoded token, URL user info, `key=value` secrets and long opaque strings) before they are written.
@@ -19,6 +23,9 @@
 - Changing `OUTPUT_PREFIX` logs a warning that files under the old prefix stay on the branch.
 - README and SECURITY.md say what is published (titles, raw chat text, outside image links) and who can read the token in Script Properties.
 - Single-file Contents writes now reuse the loaded tree when the returned commit directly follows the cached head.
+- A chat moved into the configured folder is copied even when its modification time is older than the sync cursor. After the backfill, the script compares the folder's Drive IDs with the branch about once a day and copies any that are missing, without moving the cursor.
+- Discovery batches count their JSON size exactly, including both brackets and separators, so a batch no longer goes one byte over its limit.
+- Project files: issue forms, a pull request template, a governance document, a private vulnerability reporting link in SECURITY.md, a current status section in the roadmap, a weekly Dependabot check for GitHub Actions and a CONTRIBUTORS.md file.
 
 ## 0.1.0 (2026-12-06)
 

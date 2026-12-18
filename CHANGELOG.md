@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Errors leaving the script lock keep their redacted stack frames, HTTP status and sync failure flags.
 - The folder check now treats a file whose parents cannot be read as outside the folder.
 - Log messages remove more credential shapes (URL-encoded token, URL user info, `key=value` secrets and long opaque strings) before they are written.
 - A file that synced is no longer counted as failed when its retry entry cannot be cleared; the entry stays and the next run retries it.

@@ -60,7 +60,10 @@ drive2git is not published to a package registry. You install it by copying
 `src/Code.gs` and `src/appsscript.json` into your own Google Apps Script
 project, as the README describes.
 Versions and their changes are recorded in [CHANGELOG.md](CHANGELOG.md), and
-only the maintainer decides when a version is cut.
+only the maintainer decides when a version is cut. For each version the
+maintainer publishes a GitHub release with GitHub's generated release notes,
+which name the author of every pull request merged since the last version and
+list first-time contributors.
 
 ## Security
 

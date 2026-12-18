@@ -35,6 +35,12 @@ These commands run completely offline with zero network calls and zero credentia
 - [ ] New behavior and bug fixes have regression tests in `test/code.test.mjs`.
 - [ ] Documentation (`README.md`, `docs/DESIGN.md`, `SECURITY.md`) reflects any property, scope, or behavior changes.
 
+## Recognition
+
+Every merged pull request is credited in [CONTRIBUTORS.md](CONTRIBUTORS.md) and
+in the release notes, and issue reports, reviews and discussion count as
+contributions too. [GOVERNANCE.md](GOVERNANCE.md#recognition) has the details.
+
 ## Code of Conduct
 
 Everyone who takes part in this project is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).

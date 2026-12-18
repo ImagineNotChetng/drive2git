@@ -1171,6 +1171,9 @@ function copyFileOnce_(c, f, state) {
 
   var item = changedItems[0];
   put_(c, item.path, item.bytes, item.message, state);
+  if (state.byDriveId) {
+    state.byDriveId[id] = desired.map(function (entry) { return entry.path; });
+  }
   return counts;
 }
 
@@ -1317,9 +1320,19 @@ function put_(c, path, bytes, message, state) {
   var url = API + '/repos/' + c.REPO + '/contents/' + encodePath_(path);
   var body = {message: message, content: Utilities.base64Encode(bytes), branch: c.BRANCH};
   if (existingSha) body.sha = existingSha;
-  gh_(c, 'put', url, body, [200, 201]);
-  // Contents may commit on top of concurrent writes to other paths.
-  invalidateBranchState_(st);
+  var result = gh_(c, 'put', url, body, [200, 201]).json;
+  var commit = result && result.commit;
+  // Contents may commit on top of another writer's changes to unrelated paths.
+  if (commit && commit.sha && commit.tree && commit.tree.sha &&
+      Array.isArray(commit.parents) && commit.parents.length === 1 &&
+      commit.parents[0] && commit.parents[0].sha === st.headCommitSha &&
+      result.content && result.content.sha) {
+    st.headCommitSha = commit.sha;
+    st.headTreeSha = commit.tree.sha;
+    st.byPath[path] = result.content.sha;
+  } else {
+    invalidateBranchState_(st);
+  }
   return 1;
 }
 

@@ -136,6 +136,51 @@ test("put_ skips identical content via Git Trees state and sends sha when updati
   assert.equal(gh2.calls.filter((c) => c.method === "get" && c.urlNoQuery.includes("/contents/")).length, 0);
 });
 
+function makePastes(count) {
+  return Array.from({ length: count }, (_, i) => createMockDriveFile({
+    id: "P" + i,
+    name: "Paste " + i,
+    content: "body " + i,
+    mimeType: "text/plain",
+    lastUpdated: new Date(Date.UTC(2026, 11, 1, 0, i)).toISOString(),
+  }));
+}
+
+test("twenty single-path writes share the initial recursive tree", () => {
+  const gh = createMockGitHub({ branches: { "drive2git-sync": {} } });
+  const drive = createMockDrive(FOLDER, makePastes(20));
+  const { ctx } = loadScript({ github: gh.fetch, driveApp: drive.DriveApp });
+
+  assert.equal(ctx.syncChats().written, 20);
+  assert.equal(gh.calls.filter((r) => r.method === "put").length, 20);
+  assert.equal(gh.calls.filter((r) => r.query === "recursive=1").length, 1);
+});
+
+test("a Contents commit on a different parent reloads the tree before the next paste", () => {
+  const branch = "drive2git-sync";
+  const third = "aistudio/pastes/paste-2--P2.txt";
+  let moved = false;
+  const gh = createMockGitHub({
+    branches: { [branch]: {} },
+    onRequest(req) {
+      if (!moved && req.method === "put" && req.urlNoQuery.endsWith("paste-1--P1.txt")) {
+        moved = true;
+        gh.externalUpdate(branch, third, "external change");
+      }
+    },
+  });
+  const drive = createMockDrive(FOLDER, makePastes(3));
+  const { ctx } = loadScript({ github: gh.fetch, driveApp: drive.DriveApp });
+
+  assert.equal(ctx.syncChats().written, 3);
+  assert.ok(moved);
+  assert.equal(gh.calls.filter((r) => r.query === "recursive=1").length, 2);
+  const puts = gh.calls.filter((r) => r.method === "put");
+  assert.equal(puts.length, 3);
+  assert.equal(puts[2].body.sha, gitBlobSha("external change"));
+  assert.equal(gh.getBranchFiles(branch)[third].toString(), "body 2");
+});
+
 test("branch is created from the repository default branch when missing", () => {
   const gh = createMockGitHub({
     defaultBranch: "develop",

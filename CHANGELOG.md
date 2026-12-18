@@ -18,6 +18,7 @@
 - Unreadable saved state is logged and kept under `<key>_CORRUPT` instead of being dropped silently. An oversized stored retry list is trimmed with a warning.
 - Changing `OUTPUT_PREFIX` logs a warning that files under the old prefix stay on the branch.
 - README and SECURITY.md say what is published (titles, raw chat text, outside image links) and who can read the token in Script Properties.
+- Single-file Contents writes now reuse the loaded tree when the returned commit directly follows the cached head.
 
 ## 0.1.0 (2026-12-06)
 

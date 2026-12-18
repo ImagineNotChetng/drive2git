@@ -107,7 +107,23 @@ function withScriptLock_(action, loadConfig) {
     if (c) c.deadline = Date.now() + RUN_LIMIT_MS;
     return action(c);
   } catch (err) {
-    throw new Error(redactError_(err, token));
+    var safe = new Error(redactError_(err, token));
+    if (err && typeof err === 'object') {
+      // Preserve diagnostics without copying raw responses or the unsanitized message.
+      if (typeof err.stack === 'string') {
+        var frames = err.stack.split('\n').filter(function (line) {
+          return /^\s*at\s/.test(line);
+        }).map(function (line) { return redactError_(line, token); });
+        if (frames.length) safe.stack = safe.toString() + '\n' + frames.join('\n');
+      }
+      ['statusCode', 'retryAfterMs'].forEach(function (key) {
+        if (typeof err[key] === 'number') safe[key] = err[key];
+      });
+      ['budgetExceeded', 'rateLimited', 'branchMissing', 'githubRequest'].forEach(function (key) {
+        if (typeof err[key] === 'boolean') safe[key] = err[key];
+      });
+    }
+    throw safe;
   } finally {
     lock.releaseLock();
   }

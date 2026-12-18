@@ -711,6 +711,42 @@ test("setup and teardown manage only syncChats triggers and setup runs initial s
   assert.deepEqual(triggers, [unrelatedTrigger]);
 });
 
+test("withScriptLock_ keeps failure flags and redacted stack frames when it releases the lock", () => {
+  const token = "synthetic-token";
+  const { ctx, isLockReleased } = loadScript({ props: { GITHUB_TOKEN: token } });
+  const original = Object.assign(new Error("request failed for " + token), {
+    statusCode: 429,
+    githubRequest: true,
+    rateLimited: true,
+    retryAfterMs: 1200,
+    response: token,
+  });
+  original.stack = original.message + "\n    at copyFile_ (Code:8)\n    at syncChats (" + token + ":4)";
+
+  assert.throws(() => ctx.withScriptLock_(() => { throw original; }), (error) => {
+    assert.equal(error.message, "request failed for [redacted]");
+    assert.match(error.stack, /at copyFile_ \(Code:8\)/);
+    assert.ok(!error.stack.includes(token));
+    assert.equal(error.response, undefined);
+    assert.equal(error.statusCode, 429);
+    assert.equal(error.githubRequest, true);
+    assert.equal(error.rateLimited, true);
+    assert.equal(error.retryAfterMs, 1200);
+    return true;
+  });
+  assert.equal(isLockReleased(), true);
+});
+
+test("withScriptLock_ passes on time budget errors and handles thrown strings", () => {
+  const { ctx } = loadScript();
+  assert.throws(() => ctx.withScriptLock_(() => {
+    throw Object.assign(new Error("out of time"), { budgetExceeded: true });
+  }), { budgetExceeded: true });
+  assert.throws(() => ctx.withScriptLock_(() => { throw "password=example"; }), {
+    message: "password=[redacted]",
+  });
+});
+
 test("syncChats skips when script lock is held and stops cleanly at RUN_LIMIT_MS", () => {
   // Lock unavailable
   const locked = loadScript({ lockAvailable: false });

@@ -189,6 +189,7 @@ See [`SECURITY.md`](SECURITY.md) for the threat model, scope rationale, token ro
 
 - Architecture and internals: [`docs/DESIGN.md`](docs/DESIGN.md)
 - Planned improvements and good first issues: [`ROADMAP.md`](ROADMAP.md)
+- New here? Pick one of the [good first issues nobody has opened a pull request for yet](https://github.com/javadzareei/drive2git/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22%20-linked%3Apr) and comment on it before you start. Every merged pull request is credited to its author in the GitHub release notes.
 - Release notes ([CHANGELOG.md](CHANGELOG.md))
 - Development setup and contribution rules: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - License: [`LICENSE`](LICENSE) (MIT)
